@@ -51,6 +51,12 @@ small,.dim{color:var(--dim)}
 .gcard .n{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .gcard.cur .n{color:var(--acc2);font-weight:700}
 button.small{padding:6px 10px;font-size:13px}
+#lyStage{width:100%;aspect-ratio:320/170;border-radius:10px;display:block;background:#000}
+.lyr{display:flex;align-items:center;gap:8px;padding:8px;margin-top:6px;border-radius:10px;background:rgba(0,0,0,.25);cursor:pointer}
+.lyr .t{flex:1;min-width:0}
+.lyr .t b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{font-size:11px;padding:2px 6px;border-radius:6px;background:var(--line);white-space:nowrap}
+.badge.ok{background:var(--acc);color:var(--acctxt,#fff)}
 label{display:block;margin-top:10px}
 .hide{display:none!important}
 .warn{background:#4a2a1a;border:1px solid #7a4a2a;border-radius:10px;padding:10px;margin-top:10px;font-size:14px}
@@ -125,6 +131,44 @@ label{display:block;margin-top:10px}
 </div>
 
 <div class="card">
+  <h2>🎵 歌詞模式</h2>
+  <div class="btns" style="flex-wrap:nowrap">
+    <input type="search" id="lyQ" placeholder="貼上 YT Music 分享連結，或打歌名＋歌手">
+    <button id="lySearch">搜尋</button>
+  </div>
+  <small class="dim">YT Music：歌曲「⋯」→ 分享 → 複製連結，貼到上面就會自動抓封面、歌詞和配色</small>
+  <div id="lyResults"></div>
+  <div id="lyEditor" class="hide" style="margin-top:12px">
+    <canvas id="lyStage" width="320" height="170"></canvas>
+    <label>預覽位置：<b id="lyPosTxt">0:00</b> <input type="range" id="lyPos" min="0" max="1000" value="0"></label>
+    <div class="btns" style="margin-top:6px">
+      <button class="sec small" id="lyPreview">▶ 預覽</button>
+      <button class="sec small" id="lyCover">換封面圖片</button>
+    </div>
+    <input type="file" id="lyCoverFile" accept="image/*" class="hide">
+    <div class="btns" style="margin-top:10px"><button id="lyUpload">傳到髮夾</button></div>
+    <div class="bar"><div id="lyProg"></div></div>
+  </div>
+  <div id="lyMsg" class="dim" style="margin-top:8px"></div>
+  <div style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+    <small id="lyState">連線後會顯示髮夾的歌詞狀態</small>
+    <div class="btns" style="margin-top:8px">
+      <button id="lyStart">▶ 開始</button>
+      <button class="sec" id="lyPause">⏯ 暫停／繼續</button>
+      <button class="sec small" id="lyBack">−0.5 秒</button>
+      <button class="sec small" id="lyFwd">＋0.5 秒</button>
+    </div>
+    <div class="btns" style="margin-top:8px">
+      <button class="sec small" id="lyStartAt">從預覽位置開始</button>
+      <button class="sec small" id="lyToLyr">切到歌詞模式</button>
+      <button class="sec small" id="lyToGif">切回 GIF</button>
+      <button class="sec small" id="lyFlip">觸控左右相反</button>
+    </div>
+    <small style="display:block;margin-top:8px">傳完之後手機就可以鎖螢幕，髮夾會自己計時。髮夾上：IO14 = 開始／暫停、點螢幕左半邊／右半邊 = −／＋0.5 秒、點兩下 = 暫停、BOOT 長按 1 秒 = 切換 GIF／歌詞模式</small>
+  </div>
+</div>
+
+<div class="card">
   <h2>設定</h2>
   <label>亮度 <input type="range" id="bright" min="10" max="255" value="180"></label>
   <label style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="showBat" checked> 右上角顯示電量</label>
@@ -193,6 +237,7 @@ function onMsg(m) {
   if (m.t === 'ls') listTmp.push(m);
   else if (m.t === 'lsend') { renderList(listTmp, m); listTmp = []; }
   else if (m.t === 'st') renderStatus(m);
+  else if (m.t === 'lyend') { const e = document.getElementById('lyMsg'); if (e) e.textContent = '🎵 這首播完了，髮夾已自動刪掉。搜尋下一首再傳就好。'; }
   else if (m.t === 'err' && !handledErr) info('❌ ' + m.m);
 }
 
@@ -263,10 +308,12 @@ const send = b => write(b, false);
 const withName = (op, name) => { const nb = enc.encode(name); const u = new Uint8Array(1 + nb.length); u[0] = op; u.set(nb, 1); return u; };
 
 // 上傳一個檔案（每 12 包要一次 ack；有遺失就從 ack 的位置重傳）
-async function upload(bytes, name, onProg) {
+async function upload(bytes, name, onProg, op = 0x01) {
   const nb = enc.encode(name);
   const head = new Uint8Array(5 + nb.length);
-  head[0] = 0x01; new DataView(head.buffer).setUint32(1, bytes.length, true); head.set(nb, 5);
+  head[0] = op;   // 0x01 = GIF 動畫, 0x05 = 歌詞包
+  new DataView(head.buffer).setUint32(1, bytes.length, true);
+  head.set(nb, 5);
   const ready = waitFor('ready', 5000);
   await send(head);
   await ready;
@@ -447,6 +494,10 @@ function renderStatus(s) {
   $('showBat').checked = !!s.sb;
   $('touchTxt').textContent = s.touch ? '觸控：正常（螢幕點兩下換下一張）' : '觸控：沒有偵測到（可以用 IO14 鍵換下一張）';
   if (s.mtu > 23) chunk = Math.max(20, Math.min(500, s.mtu - 3 - 6));
+  if (s.ls != null) {
+    const st = ['髮夾裡沒有歌（播完會自動刪掉）', '歌詞準備好了：在 YT Music 按播放的同時按「▶ 開始」', '播放中 ' + fmtMs(s.lp), '暫停中 ' + fmtMs(s.lp)][s.ls] || '';
+    $('lyState').textContent = (s.md ? '🎵 歌詞模式｜' : '🖼️ GIF 模式｜') + st;
+  }
 }
 
 setInterval(() => { if (cmdCh) send([0x30]).catch(() => {}); }, 20000);
@@ -983,6 +1034,337 @@ try {
     im.src = u;
   }
 } catch (e) {}
+
+// ===================== 歌詞模式 =====================
+// 歌詞框、進度條的位置要跟髮夾程式一致（髮夾從歌詞包的檔頭讀）
+const LY = { boxX: 122, boxY: 78, boxW: 176, boxH: 48, barX: 122, barY: 134, barW: 176 };
+const JFONT = '"Hiragino Sans","Hiragino Kaku Gothic ProN","PingFang TC","Noto Sans JP","Yu Gothic","Microsoft JhengHei",sans-serif';
+let song = null, lyBase = null, lyPal = null, lyCache = [], lyT = 0, lyTimer = null;
+const fmtMs = ms => { const s = Math.floor((ms || 0) / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+const rgb565 = h => { const [r, g, b] = hexRgb(h); return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3); };
+
+// LRC：[mm:ss.xx] 歌詞（一行可能有好幾個時間）
+function parseLRC(lrc) {
+  const out = [];
+  for (const raw of lrc.split(/\r?\n/)) {
+    const tags = [...raw.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
+    if (!tags.length) continue;
+    const text = raw.replace(/\[[^\]]*\]/g, '').trim();
+    for (const m of tags) out.push({ t: Math.round((+m[1] * 60 + +m[2]) * 1000), text });
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
+// 沒有時間軸的歌詞：平均分配到整首歌
+function evenLines(plain, durMs) {
+  const ls = plain.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  const step = durMs / (ls.length + 1);
+  return ls.map((text, i) => ({ t: Math.round(step * (i + 0.5)), text }));
+}
+
+// 換行：英文單字不拆開，中日文可以逐字換行
+const tokenize = str => str.match(/[A-Za-z0-9'’\-.,!?]+|\s+|./gu) || [];
+function wrapText(ctx, text, maxW) {
+  const lines = []; let cur = '';
+  for (const tk of tokenize(text)) {
+    const test = cur + tk;
+    if (!cur || ctx.measureText(test).width <= maxW) cur = test;
+    else { lines.push(cur.trimEnd()); cur = tk.trimStart(); }
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+function ellipsis(ctx, text, maxW) {
+  if (ctx.measureText(text).width <= maxW) return text;
+  let t = text;
+  while (t && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
+  return t + '…';
+}
+function rr(ctx, x, y, w, h, r) {
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+const lyColors = () => {
+  const p = lyPal || curPal || { bg: '#17122b', card: '#241c40', line: '#3b2f66', acc: '#a77bff', acc2: '#c9a8ff' };
+  return { ...p, dim: makeTheme(p).dim };
+};
+
+// 底圖：模糊封面當背景 + 面板 + 封面 + 歌名歌手（髮夾會在上面疊歌詞和進度條）
+function renderBase() {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d'), p = lyColors();
+  x.fillStyle = p.bg; x.fillRect(0, 0, W, H);
+  if (song.cover) {
+    const t = document.createElement('canvas'); t.width = 16; t.height = 9;
+    t.getContext('2d').drawImage(song.cover, 0, 0, 16, 9);
+    x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
+    x.drawImage(t, 0, 0, W, H);
+    x.fillStyle = 'rgba(0,0,0,0.45)'; x.fillRect(0, 0, W, H);
+  }
+  x.textBaseline = 'top';
+  x.fillStyle = p.acc2; x.font = `bold 12px ${JFONT}`; x.fillText('🌸 LLA Hub', 10, 7);
+  rr(x, 6, 26, 308, 140, 12); x.fillStyle = rgba(p.card, 0.72); x.fill();
+  x.lineWidth = 1.5; x.strokeStyle = rgba(p.acc, 0.85); x.stroke();
+  x.save(); rr(x, 16, 36, 96, 96, 8); x.clip();
+  if (song.cover) {
+    const cw = song.cover.width, ch = song.cover.height, sz = Math.min(cw, ch);
+    x.drawImage(song.cover, (cw - sz) / 2, (ch - sz) / 2, sz, sz, 16, 36, 96, 96);
+  } else {
+    const g = x.createLinearGradient(16, 36, 112, 132); g.addColorStop(0, p.acc); g.addColorStop(1, p.line);
+    x.fillStyle = g; x.fillRect(16, 36, 96, 96);
+    x.fillStyle = '#fff'; x.font = `bold 40px ${JFONT}`; x.textAlign = 'center'; x.fillText('♪', 64, 62); x.textAlign = 'left';
+  }
+  x.restore();
+  x.fillStyle = '#ffffff'; x.font = `bold 16px ${JFONT}`; x.fillText(ellipsis(x, song.title, 186), 122, 38);
+  x.fillStyle = p.dim; x.font = `12px ${JFONT}`; x.fillText(ellipsis(x, song.artist, 186), 122, 59);
+  lyBase = c; lyCache = [];
+}
+
+// 每一句歌詞畫成一張小圖（底圖那一塊 + 這句 + 淡淡的下一句）
+function renderLine(i) {
+  if (lyCache[i]) return lyCache[i];
+  const c = document.createElement('canvas'); c.width = LY.boxW; c.height = LY.boxH;
+  const x = c.getContext('2d'), p = lyColors();
+  x.drawImage(lyBase, LY.boxX, LY.boxY, LY.boxW, LY.boxH, 0, 0, LY.boxW, LY.boxH);
+  const cur = song.lines[i].text || '♪';
+  const nxt = song.lines[i + 1] ? (song.lines[i + 1].text || '♪') : '';
+  const maxW = LY.boxW - 4;
+  x.textBaseline = 'top';
+  let size = 15, ls = [];
+  for (; size >= 11; size--) { x.font = `bold ${size}px ${JFONT}`; ls = wrapText(x, cur, maxW); if (ls.length <= 2) break; }
+  if (ls.length > 2) ls = [ls[0], ellipsis(x, ls.slice(1).join(''), maxW)];
+  const lh = size + 4;
+  x.fillStyle = '#ffffff'; x.shadowColor = 'rgba(0,0,0,0.6)'; x.shadowBlur = 3;
+  ls.forEach((l, k) => x.fillText(l, 2, 2 + k * lh));
+  if (ls.length === 1 && nxt) {
+    x.shadowBlur = 0; x.font = `12px ${JFONT}`; x.fillStyle = p.dim;
+    x.fillText(ellipsis(x, nxt, maxW), 2, 2 + lh + 4);
+  }
+  return (lyCache[i] = c);
+}
+
+const lyIndexAt = t => { let i = 0; for (let k = 0; k < song.lines.length; k++) { if (song.lines[k].t <= t) i = k; else break; } return i; };
+
+// 預覽：跟髮夾上看到的一樣（進度條是髮夾畫的，這裡模擬）
+function drawLyPreview() {
+  if (!song || !lyBase) return;
+  const x = $('lyStage').getContext('2d'), p = lyColors();
+  x.drawImage(lyBase, 0, 0);
+  x.drawImage(renderLine(lyIndexAt(lyT)), LY.boxX, LY.boxY);
+  const fill = song.durMs ? Math.round(LY.barW * Math.min(lyT, song.durMs) / song.durMs) : 0;
+  x.fillStyle = p.line; rr(x, LY.barX, LY.barY, LY.barW, 4, 2); x.fill();
+  if (fill > 0) { x.fillStyle = p.acc; rr(x, LY.barX, LY.barY, fill, 4, 2); x.fill(); }
+  x.fillStyle = '#fff'; x.beginPath(); x.arc(LY.barX + fill, LY.barY + 2, 4, 0, Math.PI * 2); x.fill();
+  x.fillStyle = p.dim; x.font = `13px ${JFONT}`; x.textBaseline = 'top';
+  x.fillText(fmtMs(lyT), LY.barX, LY.barY + 8);
+  x.textAlign = 'right'; x.fillText(fmtMs(song.durMs), LY.barX + LY.barW, LY.barY + 8); x.textAlign = 'left';
+  $('lyPosTxt').textContent = fmtMs(lyT);
+  $('lyPos').value = song.durMs ? Math.round(lyT / song.durMs * 1000) : 0;
+}
+function stopLyPreview() { clearInterval(lyTimer); lyTimer = null; $('lyPreview').textContent = '▶ 預覽'; }
+$('lyPreview').onclick = () => {
+  if (lyTimer) { stopLyPreview(); return; }
+  let last = Date.now();
+  $('lyPreview').textContent = '⏸ 停止預覽';
+  lyTimer = setInterval(() => { const now = Date.now(); lyT += now - last; last = now; if (lyT >= song.durMs) { lyT = song.durMs; stopLyPreview(); } drawLyPreview(); }, 100);
+};
+$('lyPos').oninput = e => { if (!song) return; lyT = Math.round(+e.target.value / 1000 * song.durMs); drawLyPreview(); };
+
+function rebuildLy() {
+  renderBase(); lyT = Math.min(lyT, song.durMs);
+  $('lyEditor').classList.remove('hide'); drawLyPreview();
+}
+
+// ---- YT Music 連結 ----
+let ytCover = null;   // 從 YT Music 抓到的封面（選歌時優先用它）
+function ytId(q) {
+  const m = q.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/)|youtu\.be\/)([\w-]{11})/);
+  return m ? m[1] : null;
+}
+// 影片標題 → 比較好搜歌詞的字（拿掉【MV】、(Official Video) 之類）
+function cleanYtTitle(t) {
+  return t.replace(/【[^】]*】|\[[^\]]*\]|「|」/g, ' ')
+    .replace(/\((?:[^)]*(?:official|mv|music video|lyric|audio|video|full|ver|remaster|4k|hd)[^)]*)\)|（[^）]*(?:MV|PV|official)[^）]*）/gi, ' ')
+    .replace(/\b(?:official\s*(?:music\s*)?video|music\s*video|mv|pv|lyrics?\s*video|official\s*audio)\b/gi, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+// YT 縮圖常有黑邊：把上下左右「整排都一樣顏色」的邊切掉，再取中間正方形
+function cropYtThumb(bm) {
+  const sw = 160, sh = Math.round(bm.height / bm.width * sw);
+  const c = document.createElement('canvas'); c.width = sw; c.height = sh;
+  const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(bm, 0, 0, sw, sh);
+  const d = x.getImageData(0, 0, sw, sh).data;
+  const flat = (x0, y0, dx, dy, n) => {   // 這一排的顏色差異很小 → 是邊框
+    let sum = 0, sum2 = 0;
+    for (let k = 0; k < n; k++) { const i = ((y0 + dy * k) * sw + (x0 + dx * k)) * 4; const v = d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11; sum += v; sum2 += v * v; }
+    const m = sum / n; return sum2 / n - m * m < 60;
+  };
+  let t = 0, b = sh - 1, l = 0, r = sw - 1;
+  while (t < b - 10 && flat(0, t, 1, 0, sw)) t++;
+  while (b > t + 10 && flat(0, b, 1, 0, sw)) b--;
+  while (l < r - 10 && flat(l, t, 0, 1, b - t + 1)) l++;
+  while (r > l + 10 && flat(r, t, 0, 1, b - t + 1)) r--;
+  const k = bm.width / sw, cw = (r - l + 1) * k, ch = (b - t + 1) * k, sz = Math.min(cw, ch);
+  const out = document.createElement('canvas'); out.width = out.height = Math.min(600, Math.round(sz));
+  out.getContext('2d').drawImage(bm, l * k + (cw - sz) / 2, t * k + (ch - sz) / 2, sz, sz, 0, 0, out.width, out.height);
+  return out;
+}
+async function fetchYtCover(id) {
+  for (const f of ['maxresdefault', 'sddefault', 'hqdefault']) {
+    try {
+      const r = await fetch(`https://i.ytimg.com/vi/${id}/${f}.jpg`);
+      if (!r.ok) continue;
+      const bm = await createImageBitmap(await r.blob());
+      if (bm.width <= 120) continue;   // YouTube 找不到時會給 120x90 的灰圖
+      return cropYtThumb(bm);
+    } catch (e) { }
+  }
+  return null;
+}
+async function ytLookup(id) {
+  const r = await fetch('https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id));
+  if (!r.ok) throw new Error('讀不到這個連結（可能是私人或已刪除的影片）');
+  const j = await r.json();
+  const topic = / - Topic$/.test(j.author_name || '');
+  const artist = (j.author_name || '').replace(/ - Topic$/, '');
+  return { title: cleanYtTitle(j.title || ''), artist: topic ? artist : '', rawArtist: artist };
+}
+const normT = s => (s || '').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
+
+// 封面：先找 iTunes，找不到就用預設圖（也可以自己換）
+async function fetchCover(title, artist) {
+  try {
+    const r = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(artist + ' ' + title)}&media=music&entity=song&limit=1&country=JP`);
+    const j = await r.json();
+    const u = j.results && j.results[0] && j.results[0].artworkUrl100;
+    if (!u) return null;
+    const b = await (await fetch(u.replace('100x100bb', '600x600bb'))).blob();
+    return await createImageBitmap(b);
+  } catch (e) { return null; }
+}
+
+async function pickSong(r) {
+  stopLyPreview();
+  const dur = Math.round((r.duration || 0) * 1000);
+  let lines = r.syncedLyrics ? parseLRC(r.syncedLyrics) : [];
+  const synced = lines.length > 0;
+  if (!synced && r.plainLyrics) lines = evenLines(r.plainLyrics, dur || 180000);
+  if (!lines.length) { $('lyMsg').textContent = '❌ 這首沒有歌詞（可能是純音樂），換一個試試'; return; }
+  if (lines[0].t > 1500) lines.unshift({ t: 0, text: '♪' });   // 前奏
+  song = { title: r.trackName || '', artist: r.artistName || '', durMs: dur || (lines[lines.length - 1].t + 5000), lines, synced, cover: null };
+  lyT = 0;
+  $('lyMsg').textContent = (synced ? '✅ 有同步歌詞' : '⚠️ 這首只有沒時間軸的歌詞，已經平均分配，可能對不準') + `，共 ${lines.length} 句。找封面中…`;
+  rebuildLy();
+  $('lyEditor').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  song.cover = ytCover || await fetchCover(song.title, song.artist);
+  if (song.cover) lyPal = paletteFrom(song.cover);
+  $('lyMsg').textContent = (synced ? '✅ 有同步歌詞' : '⚠️ 只有沒時間軸的歌詞（已平均分配）') + `，共 ${lines.length} 句` + (song.cover ? (ytCover ? '，已套用 YT Music 封面和配色' : '，已套用封面配色') : '，找不到封面，可以按「換封面圖片」自己選');
+  rebuildLy();
+}
+
+async function lrclib(q) {
+  const r = await fetch('https://lrclib.net/api/search?q=' + encodeURIComponent(q));
+  return (await r.json()).filter(x => x.syncedLyrics || x.plainLyrics);
+}
+async function lySearch() {
+  let q = $('lyQ').value.trim(); if (!q) return;
+  $('lyResults').innerHTML = '';
+  try {
+    const id = ytId(q);
+    let list, yt = null;
+    if (id) {
+      $('lyMsg').textContent = '讀取 YT Music 連結中…';
+      yt = await ytLookup(id);
+      ytCover = await fetchYtCover(id);
+      $('lyMsg').textContent = `「${yt.title}」搜尋歌詞中…`;
+      list = await lrclib((yt.title + ' ' + yt.artist).trim());
+      if (!list.length && yt.artist) list = await lrclib(yt.title);
+      if (!list.length && yt.title.includes('/')) list = await lrclib(yt.title.split('/')[0]);
+      if (!list.length && yt.title.includes(' - ')) list = await lrclib(yt.title.split(' - ').pop());
+      $('lyQ').value = (yt.title + ' ' + yt.artist).trim();
+      // 歌名完全對得上、又有同步歌詞 → 直接選好
+      const tt = normT(yt.title), aa = normT(yt.artist || yt.rawArtist);
+      const best = list.find(x => x.syncedLyrics && tt.includes(normT(x.trackName)) && (!aa || normT(x.artistName).includes(aa) || aa.includes(normT(x.artistName)) || tt.includes(normT(x.artistName))));
+      if (best) { pickSong(best); return; }
+    } else {
+      ytCover = null;
+      $('lyMsg').textContent = '搜尋歌詞中…';
+      list = await lrclib(q);
+    }
+    list = list.slice(0, 12);
+    $('lyMsg').textContent = list.length ? (yt ? '封面抓好了，' : '') + '點一首選擇（有「同步」標籤的才會準）' : '找不到歌詞，試試在上面改成日文原名或只打歌名再搜尋';
+    list.sort((a, b) => (!!b.syncedLyrics) - (!!a.syncedLyrics));
+    list.forEach(it => {
+      const row = document.createElement('div'); row.className = 'lyr';
+      const t = document.createElement('div'); t.className = 't';
+      const b = document.createElement('b'); b.textContent = it.trackName;
+      const sm = document.createElement('small'); sm.textContent = `${it.artistName} · ${fmtMs((it.duration || 0) * 1000)}`;
+      t.append(b, sm);
+      const bd = document.createElement('span'); bd.className = 'badge' + (it.syncedLyrics ? ' ok' : ''); bd.textContent = it.syncedLyrics ? '同步' : '無時間軸';
+      row.append(t, bd); row.onclick = () => { $('lyResults').innerHTML = ''; pickSong(it); };
+      $('lyResults').append(row);
+    });
+  } catch (e) { $('lyMsg').textContent = '❌ 搜尋失敗：' + e.message; }
+}
+$('lySearch').onclick = lySearch;
+$('lyQ').addEventListener('keydown', e => { if (e.key === 'Enter') lySearch(); });
+
+$('lyCover').onclick = () => $('lyCoverFile').click();
+$('lyCoverFile').onchange = async e => {
+  const f = e.target.files[0]; if (!f || !song) return;
+  try { song.cover = await fileToImage(f); lyPal = paletteFrom(song.cover); rebuildLy(); } catch (err) { alert('讀不了這張圖：' + err.message); }
+  e.target.value = '';
+};
+
+const toJpeg = (c, q) => new Promise(r => c.toBlob(b => b.arrayBuffer().then(a => r(new Uint8Array(a))), 'image/jpeg', q));
+// 打包成 GLY1（格式寫在髮夾程式最上面）
+async function buildLyr() {
+  const p = lyColors();
+  const base = await toJpeg(lyBase, 0.85);
+  const lines = [];
+  for (let i = 0; i < song.lines.length; i++) {
+    lines.push({ t: song.lines[i].t, jpg: await toJpeg(renderLine(i), 0.8) });
+    $('lyMsg').textContent = `準備歌詞圖片 ${i + 1}/${song.lines.length}`;
+  }
+  let total = 32 + base.length + 2; lines.forEach(l => total += 8 + l.jpg.length);
+  const out = new Uint8Array(total), dv = new DataView(out.buffer);
+  out.set([0x47, 0x4C, 0x59, 0x31], 0);   // "GLY1"
+  dv.setUint32(4, song.durMs, true);
+  [LY.boxX, LY.boxY, LY.boxW, LY.boxH, LY.barX, LY.barY, LY.barW].forEach((v, k) => dv.setUint16(8 + k * 2, v, true));
+  dv.setUint16(22, rgb565(p.acc), true); dv.setUint16(24, rgb565(p.dim), true); dv.setUint16(26, rgb565(p.line), true);
+  dv.setUint32(28, base.length, true); out.set(base, 32);
+  let o = 32 + base.length;
+  dv.setUint16(o, lines.length, true); o += 2;
+  for (const l of lines) { dv.setUint32(o, l.t, true); dv.setUint32(o + 4, l.jpg.length, true); o += 8; out.set(l.jpg, o); o += l.jpg.length; }
+  return out;
+}
+
+$('lyUpload').onclick = async () => {
+  if (!cmdCh) { alert('請先按「連接髮夾」'); return; }
+  if (!song) return;
+  stopLyPreview();
+  $('lyUpload').disabled = true; busy = true; thumbRun++; $('lyProg').style.width = '0';
+  try {
+    const data = await buildLyr();
+    if (data.length > MAX_BYTES) throw new Error('歌詞包太大了');
+    const t0 = Date.now();
+    await upload(data, 'song', pr => { $('lyProg').style.width = (pr * 100) + '%'; $('lyMsg').textContent = `傳送中 ${Math.round(pr * 100)}%（${kb(data.length)}）`; }, 0x05);
+    $('lyMsg').textContent = `✅ 傳好了（${((Date.now() - t0) / 1000).toFixed(0)} 秒）！在 YT Music 按播放的同時，按「▶ 開始」或髮夾上的 IO14 鍵。之後手機可以鎖螢幕。`;
+    setTimeout(() => send([0x30]).catch(() => {}), 400);
+  } catch (e) { $('lyMsg').textContent = '❌ ' + e.message; send([0x04]).catch(() => {}); }
+  finally { busy = false; $('lyUpload').disabled = false; }
+};
+
+const u32le = v => { const u = new Uint8Array(4); new DataView(u.buffer).setUint32(0, v, true); return [...u]; };
+const i16le = v => { const u = new Uint8Array(2); new DataView(u.buffer).setInt16(0, v, true); return [...u]; };
+const lyCmd = bytes => send(bytes).then(() => setTimeout(() => send([0x30]).catch(() => {}), 300)).catch(e => alert(e.message));
+$('lyStart').onclick = () => lyCmd([0x41, ...u32le(0)]);
+$('lyStartAt').onclick = () => lyCmd([0x41, ...u32le(lyT)]);
+$('lyPause').onclick = () => lyCmd([0x42]);
+$('lyBack').onclick = () => lyCmd([0x43, ...i16le(-500)]);
+$('lyFwd').onclick = () => lyCmd([0x43, ...i16le(500)]);
+$('lyToLyr').onclick = () => lyCmd([0x40, 1]);
+$('lyToGif').onclick = () => lyCmd([0x40, 0]);
+$('lyFlip').onclick = () => lyCmd([0x44]);
 
 // ===================== 設定 =====================
 $('btnConnect').onclick = connect;
