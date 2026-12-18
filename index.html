@@ -1284,8 +1284,15 @@ function renderAms(s) {
     if (!s.np) { t.textContent = '🎧 已和 iPhone 音樂同步，還沒有在播的歌'; b.style.display = 'none'; return; }
     t.textContent = `🎧 iPhone 正在播 ${st}「${s.np}」${s.na ? ' – ' + s.na : ''}` + (s.nm ? '　✅ 歌詞自動同步中' : '　⚠️ 不是髮夾裡這首');
     b.style.display = s.nm ? 'none' : '';
-  } else if (s.am === 1) { t.textContent = '🎧 正在連 iPhone 的音樂資訊…'; b.style.display = 'none'; }
-  else if (s.am === 3) { t.textContent = '🎧 沒讀到 iPhone 的音樂資訊。第一次會跳「藍牙配對要求」要按「配對」（20 秒內），然後按下面的重新連。'; b.style.display = 'none'; }
+  } else if (s.am === 1) {
+    const stepTxt = { reg: '（準備中）', open: '（連線中）', search: '（等配對：有跳「藍牙配對要求」請按「配對」）', sub: '（訂閱中）' }[s.ad] || '';
+    t.textContent = '🎧 正在連 iPhone 的音樂資訊…' + stepTxt; b.style.display = 'none';
+    clearTimeout(renderAms.tm); renderAms.tm = setTimeout(() => send([0x30]).catch(() => {}), 2000);   // 自動更新
+  }
+  else if (s.am === 3) {
+    const why = { 16: '配對被拒絕或失敗', 48: '找不到音樂服務（多半是還沒配對）', 49: '音樂服務不完整' }[s.ae] || '';
+    t.textContent = `🎧 沒讀到 iPhone 的音樂資訊（錯誤 ${(s.ae || 0).toString(16)}${why ? '：' + why : ''}）。跳出「藍牙配對要求」要按「配對」，再按下面的重新連。`; b.style.display = 'none';
+  }
   else { t.textContent = '🎧 iPhone 音樂同步：未連線'; b.style.display = 'none'; }
 }
 
