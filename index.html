@@ -137,6 +137,10 @@ label{display:block;margin-top:10px}
     <button id="lySearch">搜尋</button>
   </div>
   <small class="dim">YT Music：歌曲「⋯」→ 分享 → 複製連結，貼到上面就會自動抓封面、歌詞和配色</small>
+  <div id="lyAmsBox" style="display:none;margin:8px 0;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.06)">
+    <div id="lyAms" style="font-size:13px"></div>
+    <button class="sec small" id="lyAmsSearch" style="display:none;margin-top:6px">🔎 搜尋這首並傳到髮夾</button>
+  </div>
   <div id="lyResults"></div>
   <div id="lyEditor" class="hide" style="margin-top:12px">
     <canvas id="lyStage" width="320" height="170"></canvas>
@@ -163,6 +167,7 @@ label{display:block;margin-top:10px}
       <button class="sec small" id="lyToLyr">切到歌詞模式</button>
       <button class="sec small" id="lyToGif">切回 GIF</button>
       <button class="sec small" id="lyFlip">觸控左右相反</button>
+      <button class="sec small" id="lyDel">🗑 刪除髮夾裡的歌</button>
     </div>
     <small style="display:block;margin-top:8px">傳完之後手機就可以鎖螢幕，髮夾會自己計時。髮夾上：IO14 = 開始／暫停、點螢幕左半邊／右半邊 = −／＋0.5 秒、點兩下 = 暫停、BOOT 長按 1 秒 = 切換 GIF／歌詞模式</small>
   </div>
@@ -177,6 +182,7 @@ label{display:block;margin-top:10px}
     <button class="sec" id="btnRot">畫面旋轉 180°</button>
   </div>
   <div style="margin-top:8px"><small id="touchTxt"></small></div>
+  <div style="margin-top:4px"><small id="batTxt"></small></div>
   <label>網頁背景</label>
   <div class="btns" style="margin-top:6px">
     <button class="sec" id="btnBg">更換背景圖片</button>
@@ -237,6 +243,7 @@ function onMsg(m) {
   if (m.t === 'ls') listTmp.push(m);
   else if (m.t === 'lsend') { renderList(listTmp, m); listTmp = []; }
   else if (m.t === 'st') renderStatus(m);
+  else if (m.t === 'lydel') { const e = document.getElementById('lyMsg'); if (e) e.textContent = '🗑 已經刪掉髮夾裡的歌了'; }
   else if (m.t === 'lyend') { const e = document.getElementById('lyMsg'); if (e) e.textContent = '🎵 這首播完了，髮夾已自動刪掉。搜尋下一首再傳就好。'; }
   else if (m.t === 'err' && !handledErr) info('❌ ' + m.m);
 }
@@ -489,7 +496,11 @@ function renderList(items, m) {
 
 function renderStatus(s) {
   const b = $('bat'); b.classList.remove('hide');
-  b.textContent = s.usb ? '⚡ 充電中' : '🔋 ' + s.bat + '%';
+  const chg = s.chg != null ? s.chg : (s.usb ? 1 : 0);
+  b.textContent = chg === 2 ? '🔌 USB 供電' : chg === 1 ? '⚡ 充電中 ' + s.bat + '%' : '🔋 ' + s.bat + '%';
+  b.title = (s.mv / 1000).toFixed(2) + ' V' + (chg === 2 ? '（沒偵測到電池）' : '');
+  renderAms(s);
+  if ($('batTxt')) $('batTxt').textContent = `電池：${(s.mv / 1000).toFixed(2)} V（${chg === 2 ? '沒偵測到電池，USB 供電中' : chg === 1 ? '充電中' : '用電池'}）。` + (chg !== 2 && s.mv < 3500 ? '快沒電了，請充電。' : '');
   $('bright').value = s.bri;
   $('showBat').checked = !!s.sb;
   $('touchTxt').textContent = s.touch ? '觸控：正常（螢幕點兩下換下一張）' : '觸控：沒有偵測到（可以用 IO14 鍵換下一張）';
@@ -1037,7 +1048,10 @@ try {
 
 // ===================== 歌詞模式 =====================
 // 歌詞框、進度條的位置要跟髮夾程式一致（髮夾從歌詞包的檔頭讀）
-const LY = { boxX: 122, boxY: 78, boxW: 176, boxH: 48, barX: 122, barY: 134, barW: 176 };
+const LY = { boxX: 136, boxY: 76, boxW: 176, boxH: 48, barX: 138, barY: 132, barW: 168 };
+// 封面和後面那張 CD（CD 只露出右邊一截，髮夾只要換那一小塊就能讓它轉）
+const COV = { x: 14, y: 38, s: 84 };
+const CD = { cx: 84, cy: 80, r: 40, x: 96, y: 32, w: 32, h: 96, n: 32, period: 8000 };   // 寬高要是 16 的倍數
 const JFONT = '"Hiragino Sans","Hiragino Kaku Gothic ProN","PingFang TC","Noto Sans JP","Yu Gothic","Microsoft JhengHei",sans-serif';
 let song = null, lyBase = null, lyPal = null, lyCache = [], lyT = 0, lyTimer = null;
 const fmtMs = ms => { const s = Math.floor((ms || 0) / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
@@ -1088,35 +1102,113 @@ const lyColors = () => {
   return { ...p, dim: makeTheme(p).dim };
 };
 
-// 底圖：模糊封面當背景 + 面板 + 封面 + 歌名歌手（髮夾會在上面疊歌詞和進度條）
-function renderBase() {
+// 背景：封面放大 + 模糊（縮很小再分兩次放大，所有瀏覽器都能用）
+function blurredBg(img, p) {
   const c = document.createElement('canvas'); c.width = W; c.height = H;
-  const x = c.getContext('2d'), p = lyColors();
+  const x = c.getContext('2d', { willReadFrequently: true });
   x.fillStyle = p.bg; x.fillRect(0, 0, W, H);
-  if (song.cover) {
-    const t = document.createElement('canvas'); t.width = 16; t.height = 9;
-    t.getContext('2d').drawImage(song.cover, 0, 0, 16, 9);
+  if (img) {
+    const iw = img.width, ih = img.height;
+    const cw = Math.min(iw, ih * W / H) * 0.8, ch = cw * H / W;   // 取中間、再放大一點
+    const s1 = document.createElement('canvas'); s1.width = 32; s1.height = 17;
+    const x1 = s1.getContext('2d'); x1.imageSmoothingQuality = 'high';
+    x1.drawImage(img, (iw - cw) / 2, (ih - ch) / 2, cw, ch, 0, 0, 32, 17);
+    const s2 = document.createElement('canvas'); s2.width = 96; s2.height = 51;
+    const x2 = s2.getContext('2d'); x2.imageSmoothingQuality = 'high'; x2.drawImage(s1, 0, 0, 96, 51);
     x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
-    x.drawImage(t, 0, 0, W, H);
-    x.fillStyle = 'rgba(0,0,0,0.45)'; x.fillRect(0, 0, W, H);
+    x.drawImage(s2, 0, 0, W, H);
+    // 自適應：圖越亮蓋越多暗色，字才看得清楚；再疊一層主題色
+    const d = x1.getImageData(0, 0, 32, 17).data; let L = 0;
+    for (let i = 0; i < d.length; i += 4) L += (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255;
+    L /= d.length / 4;
+    x.fillStyle = `rgba(0,0,0,${Math.max(0.08, Math.min(0.5, (L - 0.3) * 1.0 + 0.15)).toFixed(2)})`; x.fillRect(0, 0, W, H);
+    x.fillStyle = rgba(p.bg, 0.15); x.fillRect(0, 0, W, H);
   }
+  const v = x.createRadialGradient(W / 2, H / 2, 40, W / 2, H / 2, 200);   // 四周暗一點
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,0.3)');
+  x.fillStyle = v; x.fillRect(0, 0, W, H);
+  return c;
+}
+
+// CD：外圈銀色反光（不轉）+ 中間印封面（會轉）+ 中心孔
+function drawCD(x, ang, p) {
+  const { cx, cy, r } = CD;
+  x.save();
+  x.shadowColor = 'rgba(0,0,0,0.5)'; x.shadowBlur = 6;
+  x.beginPath(); x.arc(cx, cy, r, 0, Math.PI * 2); x.fillStyle = '#cfd3da'; x.fill();
+  x.shadowBlur = 0;
+  // 彩虹反光
+  if (x.createConicGradient) {
+    const g = x.createConicGradient(-0.6, cx, cy);
+    [['#e8ecf2', 0], ['#b9c2cf', 0.12], [rgba(p.acc, 0.9), 0.2], ['#f4f6fa', 0.3], ['#aab3c0', 0.45],
+     [rgba(p.acc2, 0.9), 0.58], ['#eef1f6', 0.7], ['#b3bcc9', 0.85], ['#e8ecf2', 1]].forEach(([c, t]) => g.addColorStop(t, c));
+    x.fillStyle = g; x.beginPath(); x.arc(cx, cy, r - 1, 0, Math.PI * 2); x.fill();
+  }
+  // 封面印在 CD 上（跟著轉）
+  x.save();
+  x.beginPath(); x.arc(cx, cy, r * 0.74, 0, Math.PI * 2); x.clip();
+  x.translate(cx, cy); x.rotate(ang);
+  if (song.cover) {
+    const cw = song.cover.width, ch = song.cover.height, sz = Math.min(cw, ch), d = r * 1.48;
+    x.drawImage(song.cover, (cw - sz) / 2, (ch - sz) / 2, sz, sz, -d / 2, -d / 2, d, d);
+  } else {
+    x.fillStyle = p.acc; x.fillRect(-r, -r, r * 2, r * 2);
+  }
+  // 一條白色細弧，讓轉動更明顯
+  x.strokeStyle = 'rgba(255,255,255,0.55)'; x.lineWidth = 2;
+  x.beginPath(); x.arc(0, 0, r * 0.62, -0.5, 0.5); x.stroke();
+  x.restore();
+  // 內圈透明塑膠 + 中心孔
+  x.beginPath(); x.arc(cx, cy, r * 0.26, 0, Math.PI * 2); x.fillStyle = 'rgba(220,225,235,0.85)'; x.fill();
+  x.beginPath(); x.arc(cx, cy, r * 0.12, 0, Math.PI * 2); x.fillStyle = '#111'; x.fill();
+  x.lineWidth = 1; x.strokeStyle = 'rgba(255,255,255,0.35)';
+  x.beginPath(); x.arc(cx, cy, r - 0.5, 0, Math.PI * 2); x.stroke();
+  x.restore();
+}
+
+// 整個畫面（ang = CD 轉的角度）
+function renderScene(ang) {
+  const p = lyColors();
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  x.drawImage(lyBg, 0, 0);
   x.textBaseline = 'top';
   x.fillStyle = p.acc2; x.font = `bold 12px ${JFONT}`; x.fillText('🌸 LLA Hub', 10, 7);
-  rr(x, 6, 26, 308, 140, 12); x.fillStyle = rgba(p.card, 0.72); x.fill();
-  x.lineWidth = 1.5; x.strokeStyle = rgba(p.acc, 0.85); x.stroke();
-  x.save(); rr(x, 16, 36, 96, 96, 8); x.clip();
+  rr(x, 6, 26, 308, 140, 12); x.fillStyle = rgba(p.card, 0.22); x.fill();
+  x.lineWidth = 1.2; x.strokeStyle = rgba(p.acc, 0.7); x.stroke();
+  drawCD(x, ang, p);
+  // 封面（蓋在 CD 上面）
+  x.save(); x.shadowColor = 'rgba(0,0,0,0.55)'; x.shadowBlur = 8; x.shadowOffsetX = 2;
+  rr(x, COV.x, COV.y, COV.s, COV.s, 6); x.fillStyle = '#000'; x.fill(); x.restore();
+  x.save(); rr(x, COV.x, COV.y, COV.s, COV.s, 6); x.clip();
   if (song.cover) {
     const cw = song.cover.width, ch = song.cover.height, sz = Math.min(cw, ch);
-    x.drawImage(song.cover, (cw - sz) / 2, (ch - sz) / 2, sz, sz, 16, 36, 96, 96);
+    x.drawImage(song.cover, (cw - sz) / 2, (ch - sz) / 2, sz, sz, COV.x, COV.y, COV.s, COV.s);
   } else {
-    const g = x.createLinearGradient(16, 36, 112, 132); g.addColorStop(0, p.acc); g.addColorStop(1, p.line);
-    x.fillStyle = g; x.fillRect(16, 36, 96, 96);
-    x.fillStyle = '#fff'; x.font = `bold 40px ${JFONT}`; x.textAlign = 'center'; x.fillText('♪', 64, 62); x.textAlign = 'left';
+    const g = x.createLinearGradient(COV.x, COV.y, COV.x + COV.s, COV.y + COV.s); g.addColorStop(0, p.acc); g.addColorStop(1, p.line);
+    x.fillStyle = g; x.fillRect(COV.x, COV.y, COV.s, COV.s);
+    x.fillStyle = '#fff'; x.font = `bold 40px ${JFONT}`; x.textAlign = 'center'; x.fillText('♪', COV.x + COV.s / 2, COV.y + 22); x.textAlign = 'left';
   }
   x.restore();
-  x.fillStyle = '#ffffff'; x.font = `bold 16px ${JFONT}`; x.fillText(ellipsis(x, song.title, 186), 122, 38);
-  x.fillStyle = p.dim; x.font = `12px ${JFONT}`; x.fillText(ellipsis(x, song.artist, 186), 122, 59);
-  lyBase = c; lyCache = [];
+  const tx = 138, tw = 308 - tx - 4;
+  x.fillStyle = '#ffffff'; x.font = `bold 16px ${JFONT}`; x.fillText(ellipsis(x, song.title, tw), tx, 34);
+  x.fillStyle = p.dim; x.font = `12px ${JFONT}`; x.fillText(ellipsis(x, song.artist, tw), tx, 55);
+  return c;
+}
+
+let lyBg = null, lyCd = [];
+function renderBase() {
+  lyBg = blurredBg(song.cover, lyColors());
+  lyBase = renderScene(0);
+  // CD 每一格只留露出來那一小塊
+  lyCd = [];
+  for (let k = 0; k < CD.n; k++) {
+    const sc = k ? renderScene(k / CD.n * Math.PI * 2) : lyBase;
+    const c = document.createElement('canvas'); c.width = CD.w; c.height = CD.h;
+    c.getContext('2d').drawImage(sc, CD.x, CD.y, CD.w, CD.h, 0, 0, CD.w, CD.h);
+    lyCd.push(c);
+  }
+  lyCache = [];
 }
 
 // 每一句歌詞畫成一張小圖（底圖那一塊 + 這句 + 淡淡的下一句）
@@ -1149,6 +1241,7 @@ function drawLyPreview() {
   if (!song || !lyBase) return;
   const x = $('lyStage').getContext('2d'), p = lyColors();
   x.drawImage(lyBase, 0, 0);
+  if (lyCd.length) x.drawImage(lyCd[Math.floor(lyT / (CD.period / CD.n)) % CD.n], CD.x, CD.y);
   x.drawImage(renderLine(lyIndexAt(lyT)), LY.boxX, LY.boxY);
   const fill = song.durMs ? Math.round(LY.barW * Math.min(lyT, song.durMs) / song.durMs) : 0;
   x.fillStyle = p.line; rr(x, LY.barX, LY.barY, LY.barW, 4, 2); x.fill();
@@ -1165,13 +1258,30 @@ $('lyPreview').onclick = () => {
   if (lyTimer) { stopLyPreview(); return; }
   let last = Date.now();
   $('lyPreview').textContent = '⏸ 停止預覽';
-  lyTimer = setInterval(() => { const now = Date.now(); lyT += now - last; last = now; if (lyT >= song.durMs) { lyT = song.durMs; stopLyPreview(); } drawLyPreview(); }, 100);
+  lyTimer = setInterval(() => { const now = Date.now(); lyT += now - last; last = now; if (lyT >= song.durMs) { lyT = song.durMs; stopLyPreview(); } drawLyPreview(); }, 50);
 };
 $('lyPos').oninput = e => { if (!song) return; lyT = Math.round(+e.target.value / 1000 * song.durMs); drawLyPreview(); };
 
 function rebuildLy() {
   renderBase(); lyT = Math.min(lyT, song.durMs);
   $('lyEditor').classList.remove('hide'); drawLyPreview();
+}
+
+// ---- iPhone 正在播什麼（髮夾透過藍牙從 iPhone 讀到的）----
+let amsNow = null;
+function renderAms(s) {
+  if (s.am == null) return;
+  const box = $('lyAmsBox'), t = $('lyAms'), b = $('lyAmsSearch');
+  box.style.display = '';
+  amsNow = s.np ? { title: s.np, artist: s.na || '' } : null;
+  const st = ['⏸', '▶', '⏪', '⏩'][s.ps] || '';
+  if (s.am === 2) {
+    if (!s.np) { t.textContent = '🎧 已和 iPhone 音樂同步，還沒有在播的歌'; b.style.display = 'none'; return; }
+    t.textContent = `🎧 iPhone 正在播 ${st}「${s.np}」${s.na ? ' – ' + s.na : ''}` + (s.nm ? '　✅ 歌詞自動同步中' : '　⚠️ 不是髮夾裡這首');
+    b.style.display = s.nm ? 'none' : '';
+  } else if (s.am === 1) { t.textContent = '🎧 正在連 iPhone 的音樂資訊…'; b.style.display = 'none'; }
+  else if (s.am === 3) { t.textContent = '🎧 沒讀到 iPhone 的音樂資訊（用電腦連的話是正常的，這功能只有 iPhone 有）。iPhone 第一次會跳「藍牙配對要求」，按「配對」後重新連接髮夾一次。'; b.style.display = 'none'; }
+  else { t.textContent = '🎧 iPhone 音樂同步：未連線'; b.style.display = 'none'; }
 }
 
 // ---- YT Music 連結 ----
@@ -1325,9 +1435,12 @@ async function buildLyr() {
     lines.push({ t: song.lines[i].t, jpg: await toJpeg(renderLine(i), 0.8) });
     $('lyMsg').textContent = `準備歌詞圖片 ${i + 1}/${song.lines.length}`;
   }
+  const cds = [];
+  for (const c of lyCd) cds.push(await toJpeg(c, 0.85));
   let total = 32 + base.length + 2; lines.forEach(l => total += 8 + l.jpg.length);
+  total += 12; cds.forEach(j => total += 4 + j.length);
   const out = new Uint8Array(total), dv = new DataView(out.buffer);
-  out.set([0x47, 0x4C, 0x59, 0x31], 0);   // "GLY1"
+  out.set([0x47, 0x4C, 0x59, 0x32], 0);   // "GLY2"（GLY1 + 最後多一段 CD 動畫）
   dv.setUint32(4, song.durMs, true);
   [LY.boxX, LY.boxY, LY.boxW, LY.boxH, LY.barX, LY.barY, LY.barW].forEach((v, k) => dv.setUint16(8 + k * 2, v, true));
   dv.setUint16(22, rgb565(p.acc), true); dv.setUint16(24, rgb565(p.dim), true); dv.setUint16(26, rgb565(p.line), true);
@@ -1335,6 +1448,9 @@ async function buildLyr() {
   let o = 32 + base.length;
   dv.setUint16(o, lines.length, true); o += 2;
   for (const l of lines) { dv.setUint32(o, l.t, true); dv.setUint32(o + 4, l.jpg.length, true); o += 8; out.set(l.jpg, o); o += l.jpg.length; }
+  // CD：格數, x, y, w, h, 轉一圈幾毫秒, 每格 [長度 u32][JPEG]
+  [cds.length, CD.x, CD.y, CD.w, CD.h, CD.period].forEach((v, k) => dv.setUint16(o + k * 2, v, true)); o += 12;
+  for (const j of cds) { dv.setUint32(o, j.length, true); out.set(j, o + 4); o += 4 + j.length; }
   return out;
 }
 
@@ -1347,7 +1463,7 @@ $('lyUpload').onclick = async () => {
     const data = await buildLyr();
     if (data.length > MAX_BYTES) throw new Error('歌詞包太大了');
     const t0 = Date.now();
-    await upload(data, 'song', pr => { $('lyProg').style.width = (pr * 100) + '%'; $('lyMsg').textContent = `傳送中 ${Math.round(pr * 100)}%（${kb(data.length)}）`; }, 0x05);
+    await upload(data, (song.title || '').slice(0, 30) + '\t' + (song.artist || '').slice(0, 16), pr => { $('lyProg').style.width = (pr * 100) + '%'; $('lyMsg').textContent = `傳送中 ${Math.round(pr * 100)}%（${kb(data.length)}）`; }, 0x05);
     $('lyMsg').textContent = `✅ 傳好了（${((Date.now() - t0) / 1000).toFixed(0)} 秒）！在 YT Music 按播放的同時，按「▶ 開始」或髮夾上的 IO14 鍵。之後手機可以鎖螢幕。`;
     setTimeout(() => send([0x30]).catch(() => {}), 400);
   } catch (e) { $('lyMsg').textContent = '❌ ' + e.message; send([0x04]).catch(() => {}); }
@@ -1365,6 +1481,8 @@ $('lyFwd').onclick = () => lyCmd([0x43, ...i16le(500)]);
 $('lyToLyr').onclick = () => lyCmd([0x40, 1]);
 $('lyToGif').onclick = () => lyCmd([0x40, 0]);
 $('lyFlip').onclick = () => lyCmd([0x44]);
+$('lyAmsSearch').onclick = () => { if (!amsNow) return; ytCover = null; $('lyQ').value = (amsNow.title + ' ' + amsNow.artist).trim(); lySearch(); };
+$('lyDel').onclick = () => { if (confirm('要刪掉髮夾裡現在這首歌嗎？')) lyCmd([0x45]); };
 
 // ===================== 設定 =====================
 $('btnConnect').onclick = connect;
