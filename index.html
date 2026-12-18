@@ -140,6 +140,7 @@ label{display:block;margin-top:10px}
   <div id="lyAmsBox" style="display:none;margin:8px 0;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.06)">
     <div id="lyAms" style="font-size:13px"></div>
     <button class="sec small" id="lyAmsSearch" style="display:none;margin-top:6px">🔎 搜尋這首並傳到髮夾</button>
+    <button class="sec small" id="lyAmsRetry" style="display:none;margin-top:6px">🔄 重新連 iPhone 音樂</button>
   </div>
   <div id="lyResults"></div>
   <div id="lyEditor" class="hide" style="margin-top:12px">
@@ -291,6 +292,8 @@ async function connect() {
     });
     setConn(true);
     setTimeout(() => send([0x10]).catch(() => {}), 600);   // 等 MTU 協商完再要清單
+    // 只有 iPhone / iPad 才去讀 iPhone 的音樂資訊（電腦沒有這個功能，硬要會斷線）
+    if (IS_IOS) setTimeout(() => send([0x47]).then(() => setTimeout(() => send([0x30]).catch(() => {}), 2500)).catch(() => {}), 2000);
   } catch (e) {
     // 使用者自己按取消就不顯示；其他狀況（沒有藍牙、瀏覽器關掉藍牙）都要講清楚
     if (/cancel/i.test(e.message)) return;
@@ -1269,10 +1272,12 @@ function rebuildLy() {
 
 // ---- iPhone 正在播什麼（髮夾透過藍牙從 iPhone 讀到的）----
 let amsNow = null;
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 function renderAms(s) {
-  if (s.am == null) return;
+  if (s.am == null || !IS_IOS) return;   // 電腦上不顯示
   const box = $('lyAmsBox'), t = $('lyAms'), b = $('lyAmsSearch');
   box.style.display = '';
+  $('lyAmsRetry').style.display = (s.am === 0 || s.am === 3) ? '' : 'none';
   amsNow = s.np ? { title: s.np, artist: s.na || '' } : null;
   const st = ['⏸', '▶', '⏪', '⏩'][s.ps] || '';
   if (s.am === 2) {
@@ -1280,7 +1285,7 @@ function renderAms(s) {
     t.textContent = `🎧 iPhone 正在播 ${st}「${s.np}」${s.na ? ' – ' + s.na : ''}` + (s.nm ? '　✅ 歌詞自動同步中' : '　⚠️ 不是髮夾裡這首');
     b.style.display = s.nm ? 'none' : '';
   } else if (s.am === 1) { t.textContent = '🎧 正在連 iPhone 的音樂資訊…'; b.style.display = 'none'; }
-  else if (s.am === 3) { t.textContent = '🎧 沒讀到 iPhone 的音樂資訊（用電腦連的話是正常的，這功能只有 iPhone 有）。iPhone 第一次會跳「藍牙配對要求」，按「配對」後重新連接髮夾一次。'; b.style.display = 'none'; }
+  else if (s.am === 3) { t.textContent = '🎧 沒讀到 iPhone 的音樂資訊。第一次會跳「藍牙配對要求」要按「配對」（20 秒內），然後按下面的重新連。'; b.style.display = 'none'; }
   else { t.textContent = '🎧 iPhone 音樂同步：未連線'; b.style.display = 'none'; }
 }
 
@@ -1481,6 +1486,7 @@ $('lyFwd').onclick = () => lyCmd([0x43, ...i16le(500)]);
 $('lyToLyr').onclick = () => lyCmd([0x40, 1]);
 $('lyToGif').onclick = () => lyCmd([0x40, 0]);
 $('lyFlip').onclick = () => lyCmd([0x44]);
+$('lyAmsRetry').onclick = () => lyCmd([0x47]).then(() => setTimeout(() => send([0x30]).catch(() => {}), 3000));
 $('lyAmsSearch').onclick = () => { if (!amsNow) return; ytCover = null; $('lyQ').value = (amsNow.title + ' ' + amsNow.artist).trim(); lySearch(); };
 $('lyDel').onclick = () => { if (confirm('要刪掉髮夾裡現在這首歌嗎？')) lyCmd([0x45]); };
 
