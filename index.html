@@ -1295,7 +1295,7 @@ function renderAms(s) {
   const box = $('lyAmsBox'), t = $('lyAms'), b = $('lyAmsSearch');
   box.style.display = '';
   $('lyAmsRetry').style.display = (s.am === 0 || s.am === 3) ? '' : 'none';
-  amsNow = s.np ? { title: s.np, artist: s.na || '', dur: s.nd || 0 } : null;
+  amsNow = s.np ? { title: s.np, artist: s.na || '', album: s.nl || '', dur: s.nd || 0 } : null;
   if (s.am === 2 && s.np && !s.nm && $('lyAuto').checked && !busy && !renderAms.running) {
     const k = s.np + '|' + (s.na || '');
     if (k !== renderAms.lastKey) {
@@ -1563,11 +1563,42 @@ function showLyList(list, durS) {
     $('lyResults').append(row);
   });
 }
+// ---- YT Music 封面（透過中繼站用 YT Music 自己的搜尋，封面跟 App 上一樣）----
+const RELAY = 'https://lla-relay.ru03rmpm4.workers.dev';
+const relayImg = u => RELAY + '/img?u=' + encodeURIComponent(u);
+async function ytmSearchCover(title, artist, album, durS) {
+  if (!RELAY || RELAY.includes('PLACEHOLDER')) return null;
+  const bt = baseTitle(title), fa = firstArtist(artist);
+  try {
+    const r = await fetch(RELAY + '/search?q=' + encodeURIComponent((bt + ' ' + fa).trim()));
+    if (!r.ok) return null;
+    const list = await r.json();
+    if (!Array.isArray(list) || !list.length) return null;
+    const tt = normT(bt), aa = normT(fa), al = normT(album);
+    const score = x => {
+      const n = normT(x.title), ar = normT(x.artist), ab = normT(x.album);
+      let v = 0;
+      if (n === tt) v += 5; else if (tt && (n.includes(tt) || tt.includes(n))) v += 3;
+      if (aa && (ar.includes(aa) || aa.includes(ar))) v += 3;
+      if (al && ab && (ab === al || ab.includes(al) || al.includes(ab))) v += 4;
+      if (durS > 0 && x.duration) { const d = Math.abs(x.duration - durS); v += d <= 2 ? 4 : d <= 5 ? 2 : d > 15 ? -2 : 0; }
+      return v;
+    };
+    const sorted = list.map(x => [score(x), x]).sort((a, b) => b[0] - a[0]);
+    sorted.slice(0, 6).forEach(([sc, x]) => addCoverCand({ key: 'ytm:' + (x.videoId || x.thumb), full: relayImg(x.thumb), thumb: relayImg(x.thumb), label: `YT Music：${x.title} / ${x.artist}${x.album ? ' / ' + x.album : ''}` }));
+    const best = sorted[0];
+    if (best[0] < 3) return null;
+    coverCands.sel = 'ytm:' + (best[1].videoId || best[1].thumb);
+    return await loadCoverImg(relayImg(best[1].thumb));
+  } catch (e) { return null; }
+}
+
 // ---- YouTube 封面（用歌名去 YouTube 找那首，抓它的封面）----
 const ytKeyGet = () => (localStorage.getItem('ytKey') || '').trim();
 function ytKeyShow() {
   const k = ytKeyGet();
-  $('ytKeyState').textContent = k ? 'YouTube（跟 YT Music 一樣）＋ iTunes 備用' : 'iTunes（設定 YouTube 金鑰後會跟 YT Music 一樣）';
+  const relayOk = RELAY && !RELAY.includes('PLACEHOLDER');
+  $('ytKeyState').textContent = [relayOk ? 'YT Music' : '', k ? 'YouTube' : '', 'iTunes'].filter(Boolean).join(' → ');
   $('ytKey').value = k;
 }
 $('ytKeyLink').onclick = e => { e.preventDefault(); $('ytKeyBox').classList.toggle('hide'); };
@@ -1618,9 +1649,10 @@ async function lyFromIphone(auto) {
   const durS = amsNow.dur || 0;
   $('lyMsg').textContent = `搜尋「${baseTitle(amsNow.title)}」的歌詞中…`;
   try {
-    const [res, yc] = await Promise.all([smartLyrics(amsNow.title, amsNow.artist, durS), ytSearchCover(amsNow.title, amsNow.artist)]);
+    // 先用 YT Music（跟 App 一樣的封面），找不到才用 YouTube
+    const [res, ym] = await Promise.all([smartLyrics(amsNow.title, amsNow.artist, durS), ytmSearchCover(amsNow.title, amsNow.artist, amsNow.album, durS)]);
     const { list, bt, fa } = res;
-    ytCover = yc;
+    ytCover = ym || await ytSearchCover(amsNow.title, amsNow.artist);
     $('lyQ').value = `${bt} ${fa}`.trim();
     if (!list.length) { $('lyMsg').textContent = `找不到「${bt}」的歌詞，可以在上面改成別的寫法再按搜尋`; return; }
     const top = list[0];
