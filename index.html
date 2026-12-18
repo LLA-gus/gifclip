@@ -136,11 +136,20 @@ label{display:block;margin-top:10px}
     <input type="search" id="lyQ" placeholder="貼上 YT Music 分享連結，或打歌名＋歌手">
     <button id="lySearch">搜尋</button>
   </div>
-  <small class="dim">YT Music：歌曲「⋯」→ 分享 → 複製連結，貼到上面就會自動抓封面、歌詞和配色</small>
+  <div style="display:flex;align-items:center;gap:8px;margin-top:6px">
+    <button class="sec small" id="lyPaste">📋 貼上 YT Music 連結</button>
+    <small class="dim">先在 YT Music 按「分享 → 複製連結」，封面最準</small>
+  </div>
   <div id="lyAmsBox" style="display:none;margin:8px 0;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.06)">
     <div id="lyAms" style="font-size:13px"></div>
     <button class="sec small" id="lyAmsSearch" style="display:none;margin-top:6px">🔎 搜尋這首並傳到髮夾</button>
     <button class="sec small" id="lyAmsRetry" style="display:none;margin-top:6px">🔄 重新連 iPhone 音樂</button>
+    <label style="display:flex;gap:6px;align-items:center;margin-top:8px;font-size:13px"><input type="checkbox" id="lyAuto" checked> 換歌時自動搜尋並傳到髮夾（網頁開著時）</label>
+  </div>
+  <div style="margin:4px 0 8px"><small class="dim">封面來源：<span id="ytKeyState">iTunes</span> · <a href="#" id="ytKeyLink" style="color:var(--dim)">設定 YouTube 金鑰</a></small></div>
+  <div id="ytKeyBox" class="hide" style="margin-bottom:8px;display:flex;gap:8px">
+    <input type="text" id="ytKey" placeholder="貼上 YouTube Data API 金鑰（AIza 開頭）" autocomplete="off" style="flex:1">
+    <button class="sec small" id="ytKeySave">存到髮夾</button>
   </div>
   <div id="lyResults"></div>
   <div id="lyEditor" class="hide" style="margin-top:12px">
@@ -244,6 +253,7 @@ function onMsg(m) {
   if (m.t === 'ls') listTmp.push(m);
   else if (m.t === 'lsend') { renderList(listTmp, m); listTmp = []; }
   else if (m.t === 'st') renderStatus(m);
+  else if (m.t === 'yk') { if (m.k && !ytKeyGet()) { localStorage.setItem('ytKey', m.k); ytKeyShow(); } }
   else if (m.t === 'lydel') { const e = document.getElementById('lyMsg'); if (e) e.textContent = '🗑 已經刪掉髮夾裡的歌了'; }
   else if (m.t === 'lyend') { const e = document.getElementById('lyMsg'); if (e) e.textContent = '🎵 這首播完了，髮夾已自動刪掉。搜尋下一首再傳就好。'; }
   else if (m.t === 'err' && !handledErr) info('❌ ' + m.m);
@@ -261,7 +271,7 @@ async function connect() {
   if (!navigator.bluetooth) { $('noBle').classList.remove('hide'); return; }
   if (device && device.gatt.connected) { device.gatt.disconnect(); return; }
   try {
-    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'GIF-Clip' }], optionalServices: [SVC] });
+    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'GIF-Clip' }, { services: [SVC] }], optionalServices: [SVC] });   // 用服務也能找：iPhone 已經連著髮夾時也找得到
     device.addEventListener('gattserverdisconnected', () => { cmdCh = null; setConn(false); });
     // Windows / 部分手機第一次連線常常馬上斷掉，自動重試 3 次
     let svc = null;
@@ -293,6 +303,7 @@ async function connect() {
     setConn(true);
     setTimeout(() => send([0x10]).catch(() => {}), 600);   // 等 MTU 協商完再要清單
     // 只有 iPhone / iPad 才去讀 iPhone 的音樂資訊（電腦沒有這個功能，硬要會斷線）
+    setTimeout(() => { if (!ytKeyGet()) send([0x49]).catch(() => {}); }, 1200);
     if (IS_IOS) setTimeout(() => send([0x47]).then(() => setTimeout(() => send([0x30]).catch(() => {}), 2500)).catch(() => {}), 2000);
   } catch (e) {
     // 使用者自己按取消就不顯示；其他狀況（沒有藍牙、瀏覽器關掉藍牙）都要講清楚
@@ -1278,7 +1289,14 @@ function renderAms(s) {
   const box = $('lyAmsBox'), t = $('lyAms'), b = $('lyAmsSearch');
   box.style.display = '';
   $('lyAmsRetry').style.display = (s.am === 0 || s.am === 3) ? '' : 'none';
-  amsNow = s.np ? { title: s.np, artist: s.na || '' } : null;
+  amsNow = s.np ? { title: s.np, artist: s.na || '', dur: s.nd || 0 } : null;
+  if (s.am === 2 && s.np && !s.nm && $('lyAuto').checked && !busy && !renderAms.running) {
+    const k = s.np + '|' + (s.na || '');
+    if (k !== renderAms.lastKey) {
+      renderAms.lastKey = k; renderAms.running = true;
+      lyFromIphone(true).finally(() => { renderAms.running = false; });
+    }
+  }
   const st = ['⏸', '▶', '⏪', '⏩'][s.ps] || '';
   if (s.am === 2) {
     if (!s.np) { t.textContent = '🎧 已和 iPhone 音樂同步，還沒有在播的歌'; b.style.display = 'none'; return; }
@@ -1353,15 +1371,66 @@ async function ytLookup(id) {
 const normT = s => (s || '').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
 
 // 封面：先找 iTunes，找不到就用預設圖（也可以自己換）
-async function fetchCover(title, artist) {
+// iTunes 查詢：先用 fetch，iPhone 擋掉的話改用 JSONP（script 標籤，不受跨網域限制）
+function itunesJsonp(url) {
+  return new Promise((res, rej) => {
+    const cb = 'itcb' + Date.now() + Math.floor(Math.random() * 1e4);
+    const sc = document.createElement('script');
+    const done = v => { delete window[cb]; sc.remove(); clearTimeout(t); v instanceof Error ? rej(v) : res(v); };
+    const t = setTimeout(() => done(new Error('逾時')), 8000);
+    window[cb] = j => done(j);
+    sc.onerror = () => done(new Error('載入失敗'));
+    sc.src = url + '&callback=' + cb;
+    document.head.appendChild(sc);
+  });
+}
+async function itunesSearch(term, country) {
+  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&entity=song&limit=8&country=${country}`;
+  try { const r = await fetch(url); if (r.ok) return (await r.json()).results || []; } catch (e) { }
+  try { return (await itunesJsonp(url)).results || []; } catch (e) { return null; }
+}
+// 圖片：先 fetch → bitmap，不行就用 <img crossorigin>
+async function loadCoverImg(u) {
   try {
-    const r = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(artist + ' ' + title)}&media=music&entity=song&limit=1&country=JP`);
-    const j = await r.json();
-    const u = j.results && j.results[0] && j.results[0].artworkUrl100;
-    if (!u) return null;
-    const b = await (await fetch(u.replace('100x100bb', '600x600bb'))).blob();
-    return await createImageBitmap(b);
-  } catch (e) { return null; }
+    const r = await fetch(u);
+    if (r.ok) return await createImageBitmap(await r.blob());
+  } catch (e) { }
+  return await new Promise((res, rej) => {
+    const im = new Image(); im.crossOrigin = 'anonymous';
+    im.onload = () => res(im); im.onerror = () => rej(new Error('圖片載入失敗'));
+    im.src = u;
+  });
+}
+let coverWhy = '';
+async function fetchCover(title, artist) {
+  coverWhy = '';
+  const tt = normT(title), aa = normT(artist);
+  const tries = [[(artist + ' ' + title).trim(), 'JP'], [title, 'JP'], [(artist + ' ' + title).trim(), 'TW'], [(artist + ' ' + title).trim(), 'US']];
+  let best = null, anyOk = false;
+  for (const [term, c] of tries) {
+    if (!term) continue;
+    const list = await itunesSearch(term, c);
+    if (list === null) continue;
+    anyOk = true;
+    if (!list.length) continue;
+    // 歌名對得上的優先，再看歌手，排除 Instrumental / Cover / Remix
+    const score = x => {
+      const n = normT(x.trackName), ar = normT(x.artistName);
+      let v = 0;
+      if (tt && (n === tt)) v += 4; else if (tt && (n.includes(tt) || tt.includes(n))) v += 2;
+      if (aa && (ar.includes(aa) || aa.includes(ar))) v += 3;
+      if (/instrumental|inst\.?|karaoke|cover|remix|off vocal/i.test(x.trackName + ' ' + (x.collectionName || ''))) v -= 3;
+      return v;
+    };
+    const top = list.map(x => [score(x), x]).sort((p, q) => q[0] - p[0])[0];
+    if (!best || top[0] > best[0]) best = top;
+    if (best[0] >= 5) break;
+  }
+  if (!best) { coverWhy = anyOk ? 'iTunes 查不到這首' : '連不到 iTunes'; return null; }
+  const u = best[1].artworkUrl100;
+  if (!u) { coverWhy = 'iTunes 沒有封面'; return null; }
+  try { return await loadCoverImg(u.replace('100x100bb', '600x600bb')); }
+  catch (e) { coverWhy = '封面圖片載入失敗'; return null; }
 }
 
 async function pickSong(r) {
@@ -1379,7 +1448,7 @@ async function pickSong(r) {
   $('lyEditor').scrollIntoView({ behavior: 'smooth', block: 'center' });
   song.cover = ytCover || await fetchCover(song.title, song.artist);
   if (song.cover) lyPal = paletteFrom(song.cover);
-  $('lyMsg').textContent = (synced ? '✅ 有同步歌詞' : '⚠️ 只有沒時間軸的歌詞（已平均分配）') + `，共 ${lines.length} 句` + (song.cover ? (ytCover ? '，已套用 YT Music 封面和配色' : '，已套用封面配色') : '，找不到封面，可以按「換封面圖片」自己選');
+  $('lyMsg').textContent = (synced ? '✅ 有同步歌詞' : '⚠️ 只有沒時間軸的歌詞（已平均分配）') + `，共 ${lines.length} 句` + (song.cover ? (ytCover ? '，已套用 YT Music 封面和配色' : '，已套用封面配色') : `，找不到封面（${coverWhy || '原因不明'}），可以按「換封面圖片」自己選`) + (lyDurWarn ? ' ' + lyDurWarn : '');
   rebuildLy();
 }
 
@@ -1387,7 +1456,131 @@ async function lrclib(q) {
   const r = await fetch('https://lrclib.net/api/search?q=' + encodeURIComponent(q));
   return (await r.json()).filter(x => x.syncedLyrics || x.plainLyrics);
 }
+// ---- 把 YT Music 的長標題整理成好搜的歌名 ----
+// 「ワールドイズマイン (かぐや&月見ヤチヨ ver.) [CPK! Remix] - World Is Mine」→「ワールドイズマイン」
+function baseTitle(t) {
+  return (t || '').replace(/【[^】]*】|\[[^\]]*\]|\([^)]*\)|（[^）]*）|「|」|『|』/g, ' ')
+    .split(/\s+[-–—~〜]\s+/)[0]
+    .replace(/\s+/g, ' ').trim() || (t || '').trim();
+}
+// 「supercell 和 Yachiyo Runami(cv.Saori Hayami)」→「supercell」
+function firstArtist(a) {
+  return (a || '').split(/\s*(?:,|，|&|＆|、|×|\sx\s|\sfeat\.?\s|\sft\.?\s|\s和\s|\sand\s|\swith\s)\s*/i)[0]
+    .replace(/\(cv[^)]*\)|（cv[^）]*）/gi, '').trim();
+}
+let lyDurWarn = '';
+// 用好幾種搜法找歌詞，再用「歌名、歌手、長度」排出最可能的那首
+async function smartLyrics(title, artist, durS) {
+  const bt = baseTitle(title), fa = firstArtist(artist);
+  const qs = [...new Set([`${bt} ${fa}`.trim(), bt, `${title} ${artist}`.trim()].filter(Boolean))];
+  const seen = new Map();
+  for (const q of qs) {
+    const r = await lrclib(q);
+    r.forEach(x => seen.set(x.id, x));
+    if ([...seen.values()].some(x => x.syncedLyrics) && seen.size >= 3) break;
+  }
+  const tt = normT(bt), aa = normT(fa);
+  const score = x => {
+    const n = normT(x.trackName), ar = normT(x.artistName);
+    let v = x.syncedLyrics ? 10 : 0;
+    if (n === tt) v += 5; else if (tt && (n.includes(tt) || tt.includes(n))) v += 2;
+    if (aa && (ar.includes(aa) || aa.includes(ar))) v += 3;
+    if (durS > 0 && x.duration) { const d = Math.abs(x.duration - durS); v += d <= 2 ? 6 : d <= 5 ? 3 : d > 15 ? -3 : 0; }
+    return v;
+  };
+  const list = [...seen.values()].map(x => [score(x), x]).sort((a, b) => b[0] - a[0]).map(p => p[1]);
+  return { list, bt, fa };
+}
+function durWarnFor(x, durS) {
+  if (!(durS > 0) || !x.duration) return '';
+  const d = Math.round(x.duration - durS);
+  return Math.abs(d) > 5 ? `⚠️ 這份歌詞是 ${fmtMs(x.duration * 1000)}，YT Music 那首是 ${fmtMs(durS * 1000)}（可能是 Remix / 不同版本），時間可能對不上，可以用 ±0.5 秒微調。` : '';
+}
+function showLyList(list, durS) {
+  list.slice(0, 12).forEach(it => {
+    const row = document.createElement('div'); row.className = 'lyr';
+    const t = document.createElement('div'); t.className = 't';
+    const b = document.createElement('b'); b.textContent = it.trackName;
+    const close = durS > 0 && it.duration && Math.abs(it.duration - durS) <= 3;
+    const sm = document.createElement('small'); sm.textContent = `${it.artistName} · ${fmtMs((it.duration || 0) * 1000)}${close ? ' · 長度相符' : ''}`;
+    t.append(b, sm);
+    const bd = document.createElement('span'); bd.className = 'badge' + (it.syncedLyrics ? ' ok' : ''); bd.textContent = it.syncedLyrics ? '同步' : '無時間軸';
+    row.append(t, bd); row.onclick = () => { $('lyResults').innerHTML = ''; lyDurWarn = durWarnFor(it, durS); pickSong(it); };
+    $('lyResults').append(row);
+  });
+}
+// ---- YouTube 封面（用歌名去 YouTube 找那首，抓它的封面）----
+const ytKeyGet = () => (localStorage.getItem('ytKey') || '').trim();
+function ytKeyShow() {
+  const k = ytKeyGet();
+  $('ytKeyState').textContent = k ? 'YouTube（跟 YT Music 一樣）＋ iTunes 備用' : 'iTunes（設定 YouTube 金鑰後會跟 YT Music 一樣）';
+  $('ytKey').value = k;
+}
+$('ytKeyLink').onclick = e => { e.preventDefault(); $('ytKeyBox').classList.toggle('hide'); };
+$('ytKeySave').onclick = async () => {
+  const k = $('ytKey').value.trim();
+  if (k && !/^AIza[\w-]{30,}$/.test(k)) { alert('看起來不是 YouTube API 金鑰（應該是 AIza 開頭）'); return; }
+  localStorage.setItem('ytKey', k); ytKeyShow();
+  // 也存到髮夾裡，這樣 iPhone 連上髮夾時會自動拿到，不用在手機上再貼一次
+  if (cmdCh) { try { await send([0x48, ...new TextEncoder().encode(k)]); $('lyMsg').textContent = '✅ 金鑰已存到髮夾，iPhone 連上時會自動拿到'; } catch (e) { } }
+  else $('lyMsg').textContent = '✅ 金鑰存在這個瀏覽器了（連上髮夾再按一次「存到髮夾」，iPhone 就能自動拿到）';
+  $('ytKeyBox').classList.add('hide');
+};
+ytKeyShow();
+$('lyAuto').checked = localStorage.getItem('lyAuto') !== '0';
+$('lyAuto').onchange = () => localStorage.setItem('lyAuto', $('lyAuto').checked ? '1' : '0');
+
+async function ytSearchCover(title, artist) {
+  const key = ytKeyGet(); if (!key) return null;
+  const bt = baseTitle(title), fa = firstArtist(artist);
+  try {
+    const r = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoCategoryId=10&maxResults=6&q=${encodeURIComponent((bt + ' ' + fa).trim())}&key=${encodeURIComponent(key)}`);
+    if (!r.ok) { coverWhy = `YouTube 金鑰有問題（${r.status}）`; return null; }
+    const items = (await r.json()).items || [];
+    const tt = normT(bt), aa = normT(fa);
+    const score = it => {
+      const sn = it.snippet || {}, n = normT(sn.title), ch = sn.channelTitle || '';
+      let v = 0;
+      if (/ - Topic$/.test(ch)) v += 3;
+      if (aa && normT(ch).includes(aa)) v += 2;
+      if (tt && n.includes(tt)) v += 3;
+      if (/cover|歌ってみた|karaoke|instrumental|off vocal/i.test(sn.title)) v -= 3;
+      return v;
+    };
+    const best = items.map(it => [score(it), it]).sort((a, b) => b[0] - a[0])[0];
+    if (!best || best[0] < 3) return null;
+    return await fetchYtCover(best[1].id.videoId);
+  } catch (e) { return null; }
+}
+
+// 按「搜尋這首並傳到髮夾」：用 iPhone 正在播的歌
+async function lyFromIphone(auto) {
+  if (!amsNow) return;
+  ytCover = null; lyDurWarn = '';
+  $('lyResults').innerHTML = '';
+  const durS = amsNow.dur || 0;
+  $('lyMsg').textContent = `搜尋「${baseTitle(amsNow.title)}」的歌詞中…`;
+  try {
+    const [res, yc] = await Promise.all([smartLyrics(amsNow.title, amsNow.artist, durS), ytSearchCover(amsNow.title, amsNow.artist)]);
+    const { list, bt, fa } = res;
+    ytCover = yc;
+    $('lyQ').value = `${bt} ${fa}`.trim();
+    if (!list.length) { $('lyMsg').textContent = `找不到「${bt}」的歌詞，可以在上面改成別的寫法再按搜尋`; return; }
+    const top = list[0];
+    const sure = top.syncedLyrics && (durS > 0 ? Math.abs((top.duration || 0) - durS) <= 3 : normT(top.trackName) === normT(bt));
+    if (sure || (auto && top.syncedLyrics)) {
+      lyDurWarn = durWarnFor(top, durS);
+      await pickSong(top);
+      if (auto && song && cmdCh && !busy) $('lyUpload').click();
+      return;
+    }
+    $('lyMsg').textContent = '找到幾個可能的版本，點一首（「長度相符」的最準）';
+    showLyList(list, durS);
+  } catch (e) { $('lyMsg').textContent = '❌ 搜尋失敗：' + e.message; }
+}
+
 async function lySearch() {
+  lyDurWarn = '';
   let q = $('lyQ').value.trim(); if (!q) return;
   $('lyResults').innerHTML = '';
   try {
@@ -1397,20 +1590,21 @@ async function lySearch() {
       $('lyMsg').textContent = '讀取 YT Music 連結中…';
       yt = await ytLookup(id);
       ytCover = await fetchYtCover(id);
-      $('lyMsg').textContent = `「${yt.title}」搜尋歌詞中…`;
-      list = await lrclib((yt.title + ' ' + yt.artist).trim());
-      if (!list.length && yt.artist) list = await lrclib(yt.title);
-      if (!list.length && yt.title.includes('/')) list = await lrclib(yt.title.split('/')[0]);
-      if (!list.length && yt.title.includes(' - ')) list = await lrclib(yt.title.split(' - ').pop());
-      $('lyQ').value = (yt.title + ' ' + yt.artist).trim();
-      // 歌名完全對得上、又有同步歌詞 → 直接選好
-      const tt = normT(yt.title), aa = normT(yt.artist || yt.rawArtist);
-      const best = list.find(x => x.syncedLyrics && tt.includes(normT(x.trackName)) && (!aa || normT(x.artistName).includes(aa) || aa.includes(normT(x.artistName)) || tt.includes(normT(x.artistName))));
-      if (best) { pickSong(best); return; }
+      // 如果 iPhone 正在播的就是這首，用它的長度來挑歌詞版本
+      const durS = amsNow && amsNow.dur && normT(amsNow.title).includes(normT(baseTitle(yt.title))) ? amsNow.dur : 0;
+      $('lyMsg').textContent = `封面抓好了，「${baseTitle(yt.title)}」搜尋歌詞中…`;
+      const r = await smartLyrics(yt.title, yt.artist || yt.rawArtist, durS);
+      $('lyQ').value = `${r.bt} ${r.fa}`.trim();
+      list = r.list;
+      const top = list[0];
+      const sure = top && top.syncedLyrics && (durS > 0 ? Math.abs((top.duration || 0) - durS) <= 3 : normT(top.trackName) === normT(r.bt));
+      if (sure) { pickSong(top); return; }
+      if (list.length) { $('lyMsg').textContent = '封面抓好了，點一首選擇（「長度相符」的最準）'; showLyList(list, durS); return; }
     } else {
       ytCover = null;
       $('lyMsg').textContent = '搜尋歌詞中…';
       list = await lrclib(q);
+      if (!list.length && baseTitle(q) !== q) list = await lrclib(baseTitle(q));   // 拿掉括號、版本名再搜一次
     }
     list = list.slice(0, 12);
     $('lyMsg').textContent = list.length ? (yt ? '封面抓好了，' : '') + '點一首選擇（有「同步」標籤的才會準）' : '找不到歌詞，試試在上面改成日文原名或只打歌名再搜尋';
@@ -1428,6 +1622,15 @@ async function lySearch() {
   } catch (e) { $('lyMsg').textContent = '❌ 搜尋失敗：' + e.message; }
 }
 $('lySearch').onclick = lySearch;
+$('lyPaste').onclick = async () => {
+  try {
+    const t = (await navigator.clipboard.readText()).trim();
+    if (!ytId(t)) { $('lyMsg').textContent = '剪貼簿裡沒有 YT Music 連結：在 YT Music 按「分享 → 複製連結」再回來按這個'; return; }
+    $('lyQ').value = t; lySearch();
+  } catch (e) { $('lyMsg').textContent = '這個瀏覽器不讓網頁讀剪貼簿，請在搜尋框長按「貼上」再按搜尋'; $('lyQ').focus(); }
+};
+// 網址帶 ?yt=連結 時自動搜尋（之後可以用 iPhone 捷徑直接開）
+{ const u = new URLSearchParams(location.search).get('yt'); if (u && ytId(u)) { $('lyQ').value = u; setTimeout(lySearch, 500); } }
 $('lyQ').addEventListener('keydown', e => { if (e.key === 'Enter') lySearch(); });
 
 $('lyCover').onclick = () => $('lyCoverFile').click();
@@ -1494,7 +1697,7 @@ $('lyToLyr').onclick = () => lyCmd([0x40, 1]);
 $('lyToGif').onclick = () => lyCmd([0x40, 0]);
 $('lyFlip').onclick = () => lyCmd([0x44]);
 $('lyAmsRetry').onclick = () => lyCmd([0x47]).then(() => setTimeout(() => send([0x30]).catch(() => {}), 3000));
-$('lyAmsSearch').onclick = () => { if (!amsNow) return; ytCover = null; $('lyQ').value = (amsNow.title + ' ' + amsNow.artist).trim(); lySearch(); };
+$('lyAmsSearch').onclick = () => lyFromIphone(true);
 $('lyDel').onclick = () => { if (confirm('要刪掉髮夾裡現在這首歌嗎？')) lyCmd([0x45]); };
 
 // ===================== 設定 =====================
