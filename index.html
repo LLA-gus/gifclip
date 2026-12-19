@@ -254,6 +254,7 @@ function onMsg(m) {
     if (m.t === w.t) { clearTimeout(w.timer); waiters.splice(i, 1); w.res(m); }
     else if (m.t === 'err') { clearTimeout(w.timer); waiters.splice(i, 1); w.rej(new Error(m.m || '錯誤')); handledErr = true; }
   }
+  if (m.t === 'ack' && ackHandler) ackHandler(m.o, m.r, m.g);
   if (m.t === 'th') thumbRx = { n: m.n, buf: new Uint8Array(m.s), pos: 0, seq: 0, ok: true };
   if (m.t === 'fl') fileRx = { n: m.n, buf: new Uint8Array(m.s), pos: 0, seq: 0, ok: true };
   if (m.t === 'ls') listTmp.push(m);
@@ -345,32 +346,60 @@ async function upload(bytes, name, onProg, op = 0x01) {
   await send(head);
   await ready;
 
-  let off = 0, n = 0, stuck = 0, lastAck = -1;
-  while (off < bytes.length) {
-    const len = Math.min(chunk, bytes.length - off);
-    n++;
-    const last = off + len >= bytes.length;
-    const wantAck = last || n % 12 === 0;
-    const p = new Uint8Array(6 + len);
-    p[0] = 0x02; p[1] = wantAck ? 1 : 0;
-    new DataView(p.buffer).setUint32(2, off, true);
-    p.set(bytes.subarray(off, off + len), 6);
-    const ackP = wantAck ? waitFor('ack', 6000) : null;
-    await write(p, true);
-    if (wantAck) {
-      const a = await ackP;
-      if (a.o <= lastAck) { if (++stuck > 6) throw new Error('傳輸一直失敗，請靠近一點再試'); } else stuck = 0;
-      lastAck = a.o;
-      off = a.o;
-    } else {
-      off += len;
+  // 滑動視窗：一直送，不用每 12 包就停下來等；髮夾回報的位置落後太多才倒回去重送
+  const total = bytes.length, t0 = performance.now();
+  const ACK_EVERY = 8;
+  const WIN = Math.max(16, Math.min(48, Math.floor(16000 / chunk)));   // 同時在路上的封包數
+  let base = 0, next = 0, n = 0, gen = 0, lastMove = performance.now(), coolUntil = 0, wake = null, forceAck = false;
+  let rtt = 80, lastAckAt = 0;
+  const sentAt = new Map();   // 要求確認的封包送出時間 → 算來回時間
+  const rewind = () => { next = base; gen = (gen + 1) & 127; forceAck = true; sentAt.clear(); };
+  ackHandler = (o, r, g) => {
+    const now = performance.now();
+    if (r !== undefined && sentAt.has(r)) { rtt = rtt * 0.8 + (now - sentAt.get(r)) * 0.2; sentAt.delete(r); }
+    lastAckAt = now;
+    if (o > base) { base = o; lastMove = now; }
+    if (r !== undefined) {
+      // 髮夾說：這個封包之前有東西沒收到（而且是這一輪送的）→ 馬上從缺的地方重送
+      if (g === gen && o < r) rewind();
+    } else if (now > coolUntil && o === base && next - o > ACK_EVERY * chunk * 2) {   // 舊版髮夾：用猜的
+      rewind(); coolUntil = now + 400;
     }
-    onProg(Math.min(off, bytes.length) / bytes.length);
-  }
-  const done = waitFor('done', 10000);
+    if (wake) { const f = wake; wake = null; f(); }
+  };
+  try {
+    while (base < total) {
+      const now = performance.now();
+      if (now - lastMove > 10000) throw new Error('傳輸一直失敗，請靠近一點再試');
+      const stall = Math.min(800, Math.max(150, rtt * 4));
+      if (now - Math.max(lastMove, lastAckAt) > stall && now > coolUntil) { rewind(); coolUntil = now + stall; }   // 太久沒消息：從確認的位置重送
+      if (next < total && next - base < WIN * chunk) {
+        const len = Math.min(chunk, total - next); n++;
+        const last = next + len >= total;
+        const wantAck = last || forceAck || n % ACK_EVERY === 0 || next - base + len >= WIN * chunk;
+        forceAck = false;
+        if (wantAck) sentAt.set(next + len, performance.now());
+        const p = new Uint8Array(6 + len);
+        p[0] = 0x02; p[1] = (wantAck ? 1 : 0) | (gen << 1);
+        new DataView(p.buffer).setUint32(2, next, true);
+        p.set(bytes.subarray(next, next + len), 6);
+        const off = next, g0 = gen;
+        await write(p, true);
+        if (next === off && gen === g0) next += len;   // 送的時候如果已經決定倒回去重送，就不要再往前跳
+      } else {
+        await new Promise(res => { wake = res; setTimeout(res, 300); });
+        wake = null;
+      }
+      onProg(Math.min(base, total) / total);
+    }
+  } finally { ackHandler = null; }
+  lastSpeed = total / 1024 / ((performance.now() - t0) / 1000);
+  const done = waitFor('done', 30000);   // 髮夾要把整個檔案寫進快閃記憶體，大檔要幾秒
   await send([0x03]);
   return await done;
 }
+let ackHandler = null, lastSpeed = 0;
+const speedTxt = () => lastSpeed ? `（${lastSpeed >= 1024 ? (lastSpeed / 1024).toFixed(1) + ' MB' : Math.round(lastSpeed) + ' KB'}/秒）` : '';
 
 // ===================== 縮圖 =====================
 let busy = false;          // 上傳中就先不抓縮圖
@@ -856,7 +885,7 @@ $('btnSend').onclick = async () => {
       const speed = p * data.length / Math.max(sec, 0.1);
       info(`上傳中 ${Math.round(p * 100)}%（${kb(data.length)}，約 ${kb(speed)}/秒）`);
     });
-    info(`✅ 完成！${kb(data.length)}，花了 ${((Date.now() - t0) / 1000).toFixed(0)} 秒`);
+    info(`✅ 完成！${kb(data.length)}，花了 ${((Date.now() - t0) / 1000).toFixed(1)} 秒${speedTxt()}`);
     if (thumb && done && done.n) saveThumb(thumbKey(done.n, data.length), await toDataURL(thumb));
     if (done && done.n) {
       const settings = { zoom, ox, oy, fStart, fEnd, speed };
@@ -1770,7 +1799,7 @@ $('lyUpload').onclick = async () => {
     if (data.length > MAX_BYTES) throw new Error('歌詞包太大了');
     const t0 = Date.now();
     await upload(data, (song.title || '').slice(0, 30) + '\t' + (song.artist || '').slice(0, 16), pr => { $('lyProg').style.width = (pr * 100) + '%'; $('lyMsg').textContent = `傳送中 ${Math.round(pr * 100)}%（${kb(data.length)}）`; }, 0x05);
-    $('lyMsg').textContent = `✅ 傳好了（${((Date.now() - t0) / 1000).toFixed(0)} 秒）！在 YT Music 按播放的同時，按「▶ 開始」或髮夾上的 IO14 鍵。之後手機可以鎖螢幕。`;
+    $('lyMsg').textContent = `✅ 傳好了（${((Date.now() - t0) / 1000).toFixed(1)} 秒${speedTxt()}）！在 YT Music 按播放的同時，按「▶ 開始」或髮夾上的 IO14 鍵。之後手機可以鎖螢幕。`;
     setTimeout(() => send([0x30]).catch(() => {}), 400);
   } catch (e) { $('lyMsg').textContent = '❌ ' + e.message; send([0x04]).catch(() => {}); }
   finally { busy = false; $('lyUpload').disabled = false; }
