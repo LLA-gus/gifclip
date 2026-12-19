@@ -1762,30 +1762,113 @@ $('lyCoverFile').onchange = async e => {
 
 const toJpeg = (c, q) => new Promise(r => c.toBlob(b => b.arrayBuffer().then(a => r(new Uint8Array(a))), 'image/jpeg', q));
 // 打包成 GLY1（格式寫在髮夾程式最上面）
+// ---- 歌詞「文字遮罩」：只傳文字的形狀（每點 3 種顏色 × 8 級透明度），髮夾自己疊到背景上 ----
+// 比每句一張 JPEG 小 3~5 倍，而且字更清楚
+function lineLayout(x, i) {
+  const cur = song.lines[i].text || '♪';
+  const nxt = song.lines[i + 1] ? (song.lines[i + 1].text || '♪') : '';
+  const maxW = LY.boxW - 4;
+  x.textBaseline = 'top';
+  let size = 15, ls = [];
+  for (; size >= 11; size--) { x.font = `bold ${size}px ${JFONT}`; ls = wrapText(x, cur, maxW); if (ls.length <= 2) break; }
+  if (ls.length > 2) ls = [ls[0], ellipsis(x, ls.slice(1).join(''), maxW)];
+  const lh = size + 4;
+  const next = (ls.length === 1 && nxt) ? (x.font = `12px ${JFONT}`, ellipsis(x, nxt, maxW)) : '';
+  return { size, ls, lh, next };
+}
+function maskLayer(draw) {
+  const c = document.createElement('canvas'); c.width = LY.boxW; c.height = LY.boxH;
+  const x = c.getContext('2d', { willReadFrequently: true });
+  draw(x);
+  return x.getImageData(0, 0, LY.boxW, LY.boxH).data;
+}
+// 編碼：00nnnnnn 透明×n　01cnnnnn 顏色c不透明×n　1ccaaarr 顏色c透明度a×r
+function encodeLineMask(i) {
+  const probe = document.createElement('canvas').getContext('2d');
+  const L = lineLayout(probe, i);
+  const A = maskLayer(x => { x.textBaseline = 'top'; x.font = `bold ${L.size}px ${JFONT}`; x.fillStyle = '#fff'; L.ls.forEach((l, k) => x.fillText(l, 2, 2 + k * L.lh)); });
+  const B = maskLayer(x => { if (!L.next) return; x.textBaseline = 'top'; x.font = `12px ${JFONT}`; x.fillStyle = '#fff'; x.fillText(L.next, 2, 2 + L.lh + 4); });
+  const S = maskLayer(x => {   // 只畫陰影：字畫在畫面外，陰影偏移回來
+    x.textBaseline = 'top'; x.font = `bold ${L.size}px ${JFONT}`; x.fillStyle = '#000';
+    x.shadowColor = 'rgba(0,0,0,0.6)'; x.shadowBlur = 3; x.shadowOffsetX = 1000;
+    L.ls.forEach((l, k) => x.fillText(l, 2 - 1000, 2 + k * L.lh));
+  });
+  const n = LY.boxW * LY.boxH, col = new Uint8Array(n), al = new Uint8Array(n);
+  for (let k = 0; k < n; k++) {
+    const a = A[k * 4 + 3], bb = B[k * 4 + 3], sh = S[k * 4 + 3];
+    if (a > 18) { col[k] = 0; al[k] = Math.round(a * 7 / 255); }
+    else if (bb > 18) { col[k] = 1; al[k] = Math.round(bb * 7 / 255); }
+    else if (sh > 18) { col[k] = 2; al[k] = Math.round(sh * 7 / 255); }
+  }
+  const out = [];
+  for (let k = 0; k < n;) {
+    const c = col[k], a = al[k];
+    let r = 1;
+    if (a === 0) { while (k + r < n && al[k + r] === 0 && r < 64) r++; out.push(r - 1); }
+    else if (a === 7 && c < 2) { while (k + r < n && al[k + r] === 7 && col[k + r] === c && r < 32) r++; out.push(0x40 | (c << 5) | (r - 1)); }
+    else { while (k + r < n && al[k + r] === a && col[k + r] === c && r < 4) r++; out.push(0x80 | (c << 5) | (a << 2) | (r - 1)); }
+    k += r;
+  }
+  return new Uint8Array(out);
+}
+// 再用 deflate 壓一次（iPhone 16.4+ / Chrome 都有 CompressionStream）
+// 每行格式：[0][RLE...] 沒壓縮　或　[1][原長 u16][deflate...]
+async function packLineMask(m) {
+  if (typeof CompressionStream !== 'undefined') {
+    try {
+      const cs = new CompressionStream('deflate-raw'); const w = cs.writable.getWriter(); w.write(m); w.close();
+      const z = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+      if (z.length + 3 < m.length + 1) { const o = new Uint8Array(3 + z.length); o[0] = 1; o[1] = m.length & 255; o[2] = m.length >> 8; o.set(z, 3); return o; }
+    } catch (e) { }
+  }
+  const o = new Uint8Array(1 + m.length); o[0] = 0; o.set(m, 1); return o;
+}
+
+// CD 中間那圈（封面 + 白色弧線 + 中心孔），髮夾自己轉
+const CD_LABEL = 64;
+function renderCdLabel() {
+  const c = document.createElement('canvas'); c.width = c.height = CD_LABEL;
+  const x = c.getContext('2d'), R = CD.r * 0.74, m = CD_LABEL / 2;
+  x.fillStyle = '#000'; x.fillRect(0, 0, CD_LABEL, CD_LABEL);
+  x.save(); x.beginPath(); x.arc(m, m, R, 0, Math.PI * 2); x.clip();
+  if (song.cover) {
+    const cw = song.cover.width, ch = song.cover.height, sz = Math.min(cw, ch), d = CD.r * 1.48;
+    x.drawImage(song.cover, (cw - sz) / 2, (ch - sz) / 2, sz, sz, m - d / 2, m - d / 2, d, d);
+  } else { x.fillStyle = lyColors().acc; x.fillRect(0, 0, CD_LABEL, CD_LABEL); }
+  x.strokeStyle = 'rgba(255,255,255,0.55)'; x.lineWidth = 2;
+  x.beginPath(); x.arc(m, m, CD.r * 0.62, -0.5, 0.5); x.stroke();
+  x.restore();
+  x.beginPath(); x.arc(m, m, CD.r * 0.26, 0, Math.PI * 2); x.fillStyle = 'rgba(220,225,235,0.85)'; x.fill();
+  x.beginPath(); x.arc(m, m, CD.r * 0.12, 0, Math.PI * 2); x.fillStyle = '#111'; x.fill();
+  return c;
+}
+
+// 歌詞包 GLY3：
+//   "GLY3" 長度 | 框 | 進度條 | 3 色 | 底圖 JPEG | 行數 + 每行 [時間][長度][文字遮罩]
+//   | 文字色 A(目前句) B(下一句) | CD：中心 x,y、半徑、可見起點 x、轉一圈 ms、標籤邊長、[長度][JPEG]
 async function buildLyr() {
   const p = lyColors();
   const base = await toJpeg(lyBase, 0.85);
   const lines = [];
   for (let i = 0; i < song.lines.length; i++) {
-    lines.push({ t: song.lines[i].t, jpg: await toJpeg(renderLine(i), 0.8) });
-    $('lyMsg').textContent = `準備歌詞圖片 ${i + 1}/${song.lines.length}`;
+    lines.push({ t: song.lines[i].t, m: await packLineMask(encodeLineMask(i)) });
+    if (i % 8 === 0) { $('lyMsg').textContent = `準備歌詞 ${i + 1}/${song.lines.length}`; await new Promise(r => setTimeout(r, 0)); }
   }
-  const cds = [];
-  for (const c of lyCd) cds.push(await toJpeg(c, 0.85));
-  let total = 32 + base.length + 2; lines.forEach(l => total += 8 + l.jpg.length);
-  total += 12; cds.forEach(j => total += 4 + j.length);
+  const label = await toJpeg(renderCdLabel(), 0.85);
+  let total = 32 + base.length + 2; lines.forEach(l => total += 8 + l.m.length);
+  total += 4 + 14 + 4 + label.length;
   const out = new Uint8Array(total), dv = new DataView(out.buffer);
-  out.set([0x47, 0x4C, 0x59, 0x32], 0);   // "GLY2"（GLY1 + 最後多一段 CD 動畫）
+  out.set([0x47, 0x4C, 0x59, 0x33], 0);   // "GLY3"
   dv.setUint32(4, song.durMs, true);
   [LY.boxX, LY.boxY, LY.boxW, LY.boxH, LY.barX, LY.barY, LY.barW].forEach((v, k) => dv.setUint16(8 + k * 2, v, true));
   dv.setUint16(22, rgb565(p.acc), true); dv.setUint16(24, rgb565(p.dim), true); dv.setUint16(26, rgb565(p.line), true);
   dv.setUint32(28, base.length, true); out.set(base, 32);
   let o = 32 + base.length;
   dv.setUint16(o, lines.length, true); o += 2;
-  for (const l of lines) { dv.setUint32(o, l.t, true); dv.setUint32(o + 4, l.jpg.length, true); o += 8; out.set(l.jpg, o); o += l.jpg.length; }
-  // CD：格數, x, y, w, h, 轉一圈幾毫秒, 每格 [長度 u32][JPEG]
-  [cds.length, CD.x, CD.y, CD.w, CD.h, CD.period].forEach((v, k) => dv.setUint16(o + k * 2, v, true)); o += 12;
-  for (const j of cds) { dv.setUint32(o, j.length, true); out.set(j, o + 4); o += 4 + j.length; }
+  for (const l of lines) { dv.setUint32(o, l.t, true); dv.setUint32(o + 4, l.m.length, true); o += 8; out.set(l.m, o); o += l.m.length; }
+  dv.setUint16(o, 0xFFFF, true); dv.setUint16(o + 2, rgb565(p.dim), true); o += 4;
+  [CD.cx, CD.cy, Math.round(CD.r * 0.74), COV.x + COV.s, CD.period, CD_LABEL, 0].forEach((v, k) => dv.setUint16(o + k * 2, v, true)); o += 14;
+  dv.setUint32(o, label.length, true); out.set(label, o + 4); o += 4 + label.length;
   return out;
 }
 
